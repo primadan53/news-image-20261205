@@ -1,66 +1,96 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+// News-image entry for the make.fun bounty news-image-20261205 (v2).
+// The finished front page ships beside this file as entry.png; this
+// program's only job is to place an exact copy of it at
+// <output>/entry.png for the grader, and to refuse when the image
+// breaks the competition's own limits (at most 1 MiB, at most
+// 1024x1024 pixels, PNG or JPEG). No network, no rendering, no
+// randomness: the same bytes go out on every run.
+// Runs on Node 22 (TypeScript runs as-is). Local check:
+//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-// Menyalin entry.png (di folder yang sama dengan program ini)
-// ke /output/entry.png, lalu memastikan salinannya sama persis.
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-function fail(message: string): never {
-  throw new Error(message);
-}
+const IMAGE_NAME = 'entry.png';
+const MAX_BYTES = 1_048_576;
+const MAX_SIDE = 1024;
 
-function main(): void {
-  const scriptPath = process.argv[1];
-  const programDir = scriptPath ? dirname(resolve(scriptPath)) : process.cwd();
-  const inputPath = join(programDir, "entry.png");
-  const outputDir = "/output";
-  const outputPath = join(outputDir, "entry.png");
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
-  if (!existsSync(inputPath)) {
-    fail(`file input tidak ditemukan: ${inputPath}`);
-  }
-
-  let inputSize: number;
-  try {
-    inputSize = statSync(inputPath).size;
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    fail(`tidak bisa membaca file input ${inputPath}: ${detail}`);
-  }
-
-  const pngSignature = Buffer.from([
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-  ]);
-  const header = readFileSync(inputPath).subarray(0, 8);
-  if (!header.equals(pngSignature)) {
-    fail(`file input bukan PNG yang valid: ${inputPath}`);
-  }
-
-  try {
-    mkdirSync(outputDir, { recursive: true });
-    copyFileSync(inputPath, outputPath);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    fail(`tidak bisa menyalin ke ${outputPath}: ${detail}`);
-  }
-
-  if (!existsSync(outputPath)) {
-    fail(`file output tidak ada setelah disalin: ${outputPath}`);
-  }
-
-  const outputSize = statSync(outputPath).size;
-  if (outputSize !== inputSize) {
-    fail(
-      `ukuran output (${outputSize} byte) tidak sama dengan input (${inputSize} byte)`
-    );
-  }
-
-  console.log(`Disalin ${inputSize} byte: ${inputPath} -> ${outputPath}`);
-}
-
-try {
-  main();
-} catch (error) {
-  const detail = error instanceof Error ? error.message : String(error);
-  console.error(`Gagal: ${detail}`);
+function die(message: string): never {
+  console.error(`main.ts: ${message}`);
   process.exit(1);
 }
+
+function pngSize(bytes: Buffer): { width: number; height: number } | null {
+  if (bytes.length < 24) return null;
+  for (let i = 0; i < PNG_MAGIC.length; i++) {
+    if (bytes[i] !== PNG_MAGIC[i]) return null;
+  }
+  if (bytes.toString('ascii', 12, 16) !== 'IHDR') return null;
+  return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+}
+
+function jpegSize(bytes: Buffer): { width: number; height: number } | null {
+  const u16 = (i: number): number => (bytes[i] << 8) | bytes[i + 1];
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  for (let pos = 2; pos + 9 < bytes.length; ) {
+    if (bytes[pos] !== 0xff) return null;
+    const code = bytes[pos + 1];
+    if (code === 0xff) {
+      pos += 1;
+      continue;
+    }
+    if (code === 0x01 || (code >= 0xd0 && code <= 0xd8)) {
+      pos += 2;
+      continue;
+    }
+    if (code === 0xd9 || code === 0xda) return null;
+    if (code >= 0xc0 && code <= 0xcf && code !== 0xc4 && code !== 0xc8 && code !== 0xcc) {
+      return { width: u16(pos + 7), height: u16(pos + 5) };
+    }
+    pos += 2 + u16(pos + 2);
+  }
+  return null;
+}
+
+async function main(): Promise<void> {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const sourcePath = join(here, IMAGE_NAME);
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  const destPath = join(outDir, IMAGE_NAME);
+
+  let source: Buffer;
+  try {
+    source = await readFile(sourcePath);
+  } catch {
+    die(`cannot read ${sourcePath}`);
+  }
+
+  if (source.length > MAX_BYTES) {
+    die(`${IMAGE_NAME} is ${source.length} bytes (max ${MAX_BYTES})`);
+  }
+  const size = pngSize(source) ?? jpegSize(source);
+  if (size === null) {
+    die(`${IMAGE_NAME} is neither a readable PNG nor a JPEG`);
+  }
+  if (size.width > MAX_SIDE || size.height > MAX_SIDE) {
+    die(`${IMAGE_NAME} is ${size.width}x${size.height} (max ${MAX_SIDE}x${MAX_SIDE})`);
+  }
+
+  try {
+    await mkdir(outDir, { recursive: true });
+    await writeFile(destPath, source);
+  } catch {
+    die(`cannot write ${destPath}`);
+  }
+
+  const written = await readFile(destPath);
+  if (!written.equals(source)) {
+    die(`copy differs from source (${written.length} bytes vs ${source.length})`);
+  }
+  console.log(`copied ${source.length} bytes (${size.width}x${size.height}) to ${destPath}`);
+}
+
+await main();
